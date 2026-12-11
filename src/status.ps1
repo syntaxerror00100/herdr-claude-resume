@@ -10,6 +10,16 @@ param([string]$Forget)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 
+$nativeSeen = Get-HcrNativeSeenPath
+if ($nativeSeen -and (Test-Path -LiteralPath $nativeSeen)) {
+    Write-Host ('Claude Code now tells herdr itself how to bring its sessions back (OSC 7577, first seen {0}).' -f ([System.IO.File]::ReadAllText($nativeSeen) -replace ' terminal.*', '')) -ForegroundColor Yellow
+    Write-Host 'herdr-claude-resume is no longer needed, and it steps aside where herdr restores Claude itself. Remove it with:' -ForegroundColor Yellow
+    $uninstall = Join-Path $PSScriptRoot 'uninstall.ps1'
+    if (-not (Test-Path -LiteralPath $uninstall)) { $uninstall = Join-Path (Split-Path -Parent $PSScriptRoot) 'uninstall.ps1' }
+    Write-Host ('  powershell -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $uninstall) -ForegroundColor Yellow
+    Write-Host ''
+}
+
 if (-not (Get-HcrHcPath)) { Write-Host 'hc (herdr-core) was not found on PATH.'; exit 1 }
 
 if ($Forget) {

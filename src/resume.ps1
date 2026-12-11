@@ -21,9 +21,36 @@
 # stderr into an error here.
 $ErrorActionPreference = 'SilentlyContinue'
 
+# herdr-core brings a program back itself (OSC 7577) by starting this shell with
+# "hc __resume <file>" as its command, which runs after the profile. Starting Claude
+# here as well would resume it twice, so step aside.
+$hcrHerdrRestores = [Environment]::CommandLine -match '\s__resume\s'
+
 # Once per shell: running the profile again (. $PROFILE) must not start Claude.
-if ($env:HC_TERMINAL_ID -and $env:HERDR_CLAUDE_RESUME -ne 'off' -and -not $global:HerdrClaudeResumeRan) {
+if ($env:HC_TERMINAL_ID -and $env:HERDR_CLAUDE_RESUME -ne 'off' -and -not $hcrHerdrRestores -and -not $global:HerdrClaudeResumeRan) {
     $global:HerdrClaudeResumeRan = $true
+
+    # Once Claude Code reports OSC 7577 itself (the hook notes it when it sees a
+    # report), this tool is no longer needed: say so in one new shell a day.
+    $hcrState = $null
+    if ($env:LOCALAPPDATA) { $hcrState = Join-Path $env:LOCALAPPDATA 'herdr-claude-resume' }
+    if ($hcrState -and (Test-Path -LiteralPath (Join-Path $hcrState 'native-seen'))) {
+        try {
+            $hcrToldFile = Join-Path $hcrState 'native-told'
+            $hcrToday = Get-Date -Format 'yyyy-MM-dd'
+            $hcrTold = ''
+            if (Test-Path -LiteralPath $hcrToldFile) { $hcrTold = [System.IO.File]::ReadAllText($hcrToldFile).Trim() }
+            if ($hcrTold -ne $hcrToday) {
+                [System.IO.File]::WriteAllText($hcrToldFile, $hcrToday)
+                $hcrUninstall = Join-Path $PSScriptRoot 'uninstall.ps1'
+                if (-not (Test-Path -LiteralPath $hcrUninstall)) { $hcrUninstall = Join-Path (Split-Path -Parent $PSScriptRoot) 'uninstall.ps1' }
+                Write-Host 'herdr-claude-resume: Claude Code now tells herdr itself how to bring its sessions back (OSC 7577),' -ForegroundColor Yellow
+                Write-Host 'so herdr-claude-resume is no longer needed. Remove it with:' -ForegroundColor Yellow
+                Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$hcrUninstall`"" -ForegroundColor Yellow
+            }
+        } catch { }
+    }
+
     # Fast path, since this runs in every new shell: one hc call, and nothing else is
     # loaded unless the terminal has a saved session.
     $hcrHc = $env:HERDR_CLAUDE_RESUME_HC

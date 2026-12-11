@@ -100,6 +100,61 @@ function Get-HcrTerminal {
     try { return (ConvertFrom-Json -InputObject $json) } catch { return $null }
 }
 
+function Get-HcrCoreStateDir {
+    # herdr-core's own state folder, found the way herdr-core finds it:
+    # XDG_STATE_HOME (else %LOCALAPPDATA%), then herdr-core\<HC_SESSION, else default>.
+    $base = $env:XDG_STATE_HOME
+    if (-not $base) { $base = $env:LOCALAPPDATA }
+    if (-not $base) { return $null }
+    $session = $env:HC_SESSION
+    if (-not $session) { $session = 'default' }
+    return (Join-Path (Join-Path $base 'herdr-core') $session)
+}
+
+function Test-HcrNativeReport {
+    # True when herdr-core holds an OSC 7577 report for this session in this terminal:
+    # Claude Code (or a plugin) has told herdr itself how to bring the session back.
+    # hc does not show these reports, so this reads herdr-core's state file. It only
+    # reads, never shows the file's contents, and counts anything unexpected as no.
+    param([string]$TerminalId, [string]$SessionId, [string]$StateDir = (Get-HcrCoreStateDir))
+    if (-not $StateDir -or -not $TerminalId -or -not $SessionId) { return $false }
+    try {
+        $text = [System.IO.File]::ReadAllText((Join-Path $StateDir 'terminals.json'))
+        # Quick test before parsing: a report has an "ancestors" list, and names the session.
+        if (-not $text.Contains('"ancestors"') -or -not $text.Contains($SessionId)) { return $false }
+        $state = ConvertFrom-Json -InputObject $text
+        $terminals = $state.terminals
+        if ($terminals -isnot [array]) { $terminals = @($terminals.PSObject.Properties | ForEach-Object { $_.Value }) }
+        foreach ($t in $terminals) {
+            if (-not $t -or [string]$t.address -ne $TerminalId) { continue }
+            if (-not $t.resume -or -not $t.resume.words) { return $false }
+            foreach ($word in $t.resume.words.PSObject.Properties) {
+                $record = $word.Value.record
+                if ($record -and (@($record.argv) -contains $SessionId)) { return $true }
+            }
+            return $false
+        }
+    } catch { }
+    return $false
+}
+
+function Get-HcrNativeSeenPath {
+    # Exists once a Claude Code that reports OSC 7577 has been seen.
+    if (-not $env:LOCALAPPDATA) { return $null }
+    return (Join-Path $env:LOCALAPPDATA 'herdr-claude-resume\native-seen')
+}
+
+function Set-HcrNativeSeen {
+    param([string]$Detail)
+    $path = Get-HcrNativeSeenPath
+    if (-not $path -or (Test-Path -LiteralPath $path)) { return }
+    try {
+        $dir = Split-Path -Parent $path
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [System.IO.File]::WriteAllText($path, ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm'), $Detail))
+    } catch { }
+}
+
 function Get-HcrLabel {
     param($Terminal, [string]$Key)
     if (-not $Terminal -or -not $Terminal.labels) { return $null }
@@ -377,6 +432,16 @@ function Invoke-HcrHook {
     if ((Get-HcrLabel $terminal $script:HcrEndedKey) -eq $endedMark) { return 'ended' }
     $launch = Get-HcrLaunchInfo -Argv @($foreground.argv)
     if ($launch.Print) { return 'print-mode' }
+
+    # Claude Code (or a plugin) reports OSC 7577, so herdr-core brings this session
+    # back by itself. Step aside, so that it is not resumed twice, and note that this
+    # tool is no longer needed. Only this session's own record is removed: a Claude
+    # started inside another one has a session of its own.
+    if (Test-HcrNativeReport -TerminalId $TerminalId -SessionId $sessionId) {
+        Set-HcrNativeSeen -Detail ('terminal {0}, session {1}' -f $TerminalId, $sessionId)
+        if ($saved -eq $sessionId) { [void](Clear-HcrLabels -Address $TerminalId) }
+        return 'native'
+    }
 
     $isNew = $false
     if ($hookEvent -eq 'SessionStart') {

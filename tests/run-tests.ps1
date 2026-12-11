@@ -15,9 +15,14 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 # Never reach a real herdr-core from the tests.
 $savedEnv = @{}
 foreach ($name in @('HERDR_CLAUDE_RESUME_HC', 'HC_TERMINAL_ID', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR',
-        'HERDR_CLAUDE_RESUME', 'HERDR_CLAUDE_RESUME_STAGGER_MS', 'HERDR_CLAUDE_RESUME_KEEP_BYPASS', 'PATH', 'HCR_FAKE_HC_INJECT')) {
+        'HERDR_CLAUDE_RESUME', 'HERDR_CLAUDE_RESUME_STAGGER_MS', 'HERDR_CLAUDE_RESUME_KEEP_BYPASS', 'PATH', 'HCR_FAKE_HC_INJECT',
+        'LOCALAPPDATA', 'XDG_STATE_HOME', 'HC_SESSION')) {
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
 }
+# Nor read herdr-core's real state, nor write notes into the real %LOCALAPPDATA%.
+$env:LOCALAPPDATA = Join-Path $tmp 'appdata'
+$env:XDG_STATE_HOME = Join-Path $tmp 'state'
+$env:HC_SESSION = 'test'
 $env:HERDR_CLAUDE_RESUME_HC = Join-Path $PSScriptRoot 'fake-hc.ps1'
 $env:HCR_FAKE_HC_STATE = Join-Path $tmp 'hc-state.json'
 $env:HCR_FAKE_HC_LOG = Join-Path $tmp 'hc-label.log'
@@ -327,6 +332,55 @@ try {
         Assert-Equal $null (Get-SavedLabels).Pending 'pending'
         Assert-Equal $sid (Get-SavedLabels).Session 'session'
     }
+    $coreState = Join-Path $env:XDG_STATE_HOME 'herdr-core\test'
+    New-Item -ItemType Directory -Path $coreState -Force | Out-Null
+    function Set-CoreState {
+        # herdr-core's terminals.json, with an OSC 7577 report in terminal t1 when -Argv is given.
+        param([string[]]$Argv, [string]$Address = 't1')
+        $words = [ordered]@{}
+        if ($Argv) {
+            $words['200'] = [ordered]@{ time = 1; offset = 0; record = [ordered]@{
+                    owner = @{ pid = 200; start = 1 }; ancestors = @(@{ pid = 100; start = 1 }); argv = $Argv
+                    reported_cwd = 'C:/p'; owner_cwd = $null; gone_since = $null } }
+        }
+        $state = [ordered]@{ next_id = 2; terminals = [ordered]@{
+                '1' = [ordered]@{ address = $Address; labels = @{}; resume = [ordered]@{ token = 'secret'; words = $words; launch = $null; rearmed = $false } } } }
+        ConvertTo-Json -InputObject $state -Depth 10 | Set-Content -LiteralPath (Join-Path $coreState 'terminals.json') -Encoding UTF8
+    }
+    $nativeSeen = Join-Path $env:LOCALAPPDATA 'herdr-claude-resume\native-seen'
+
+    Test-Case 'finds herdr-core''s own resume report for the session' {
+        Assert-Equal (Join-Path $env:XDG_STATE_HOME 'herdr-core\test') (Get-HcrCoreStateDir) 'state folder'
+        Set-CoreState -Argv @('claude', '--resume', $sid)
+        Assert-True (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid) 'reported'
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't2' -SessionId $sid)) 'other terminal'
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid2)) 'other session'
+        Set-CoreState -Argv @('claude')
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid)) 'a report without the session'
+        Set-CoreState
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid)) 'no report'
+        Set-Content -LiteralPath (Join-Path $coreState 'terminals.json') -Value ('{"terminals": "ancestors ' + $sid)
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid)) 'broken file'
+        Remove-Item -LiteralPath (Join-Path $coreState 'terminals.json')
+        Assert-True (-not (Test-HcrNativeReport -TerminalId 't1' -SessionId $sid)) 'no file'
+    }
+    Test-Case 'when Claude reports OSC 7577 itself, the hook steps aside and notes it' {
+        Set-CoreState -Argv @('claude', '--resume', $sid)
+        Set-FakeTerminals @(New-Terminal -Labels (Get-RecordedLabels))
+        try {
+            Assert-Equal 'native' (Invoke-HcrHook -Payload (New-Payload 'UserPromptSubmit') -TerminalId 't1' -Ancestors $own -ProjectDir $projectDir) 'result'
+            Assert-Equal $null (Get-SavedLabels).Session 'own record removed'
+            Assert-True (Test-Path -LiteralPath $nativeSeen) 'noted'
+            # A Claude started inside the terminal's Claude reports for its own session.
+            Set-CoreState -Argv @('claude', '--resume', $sid2)
+            Set-FakeTerminals @(New-Terminal -Labels (Get-RecordedLabels))
+            Assert-Equal 'native' (Invoke-HcrHook -Payload (New-Payload 'UserPromptSubmit' -Session $sid2) -TerminalId 't1' -Ancestors $nested -ProjectDir $projectDir) 'nested'
+            Assert-Equal $sid (Get-SavedLabels).Session 'outer record kept'
+        } finally {
+            Remove-Item -LiteralPath (Join-Path $coreState 'terminals.json') -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $nativeSeen -ErrorAction SilentlyContinue
+        }
+    }
     Test-Case 'no terminal, no foreground program, bad input' {
         Set-FakeTerminals @(New-Terminal -Argv @())
         Assert-Equal 'no-terminal' (Invoke-HcrHook -Payload (New-Payload 'SessionStart') -TerminalId 't9' -Ancestors $own) 'terminal'
@@ -504,6 +558,46 @@ try {
         } finally {
             Remove-Item Env:HERDR_CLAUDE_RESUME -ErrorAction SilentlyContinue
             Remove-Item Env:HC_TERMINAL_ID -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-Case 'resume.ps1 steps aside while herdr restores a program, and says once a day that it can go' {
+        $shell = (Get-Process -Id $PID).Path
+        $resume = Join-Path $root 'src\resume.ps1'
+        $bin = Join-Path $tmp 'bin'
+        New-Item -ItemType Directory -Path $bin -Force | Out-Null
+        Copy-Item -LiteralPath $fakeClaude -Destination (Join-Path $bin 'claude.ps1') -Force
+        # The child shell makes itself the terminal's own program, then runs the profile script.
+        $prep = '$s = Get-Content -Raw -LiteralPath $env:HCR_FAKE_HC_STATE | ConvertFrom-Json; $s.terminals[0].pid = $PID; ' +
+            'ConvertTo-Json -InputObject $s -Depth 20 | Set-Content -LiteralPath $env:HCR_FAKE_HC_STATE -Encoding UTF8; ' +
+            "& '$resume'"
+        $runChild = {
+            param([string]$Command)
+            Remove-Item -LiteralPath $env:HCR_FAKE_CLAUDE_LOG -ErrorAction SilentlyContinue
+            Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels))
+            $out = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $Command
+            return [pscustomobject]@{ Output = ((@($out) -join "`n")); Resumed = (Test-Path -LiteralPath $env:HCR_FAKE_CLAUDE_LOG) }
+        }
+        $env:PATH = $bin + ';' + (Join-Path $env:SystemRoot 'System32')
+        $env:HC_TERMINAL_ID = 't1'
+        $env:HERDR_CLAUDE_RESUME_STAGGER_MS = '0'
+        $env:HCR_FAKE_CLAUDE_STARTS = '1'
+        try {
+            Assert-True (& $runChild $prep).Resumed 'a plain recovered shell resumes'
+            # herdr's own restore: powershell -NoExit -Command "...; & 'hc.exe' __resume '<file>'"
+            Assert-True (-not (& $runChild ($prep + "; # & 'hc.exe' __resume 'resume-4-x.json'")).Resumed) 'steps aside for herdr''s own restore'
+
+            New-Item -ItemType Directory -Path (Split-Path -Parent $nativeSeen) -Force | Out-Null
+            Set-Content -LiteralPath $nativeSeen -Value 'seen'
+            $first = & $runChild $prep
+            Assert-True ($first.Output -match 'no longer needed') "notice shown: $($first.Output)"
+            Assert-True ($first.Output -match 'uninstall\.ps1') 'with the uninstall command'
+            Assert-True ($first.Resumed) 'still resumes'
+            Assert-True (-not ((& $runChild $prep).Output -match 'no longer needed')) 'once a day'
+        } finally {
+            Remove-Item -LiteralPath (Split-Path -Parent $nativeSeen) -Recurse -ErrorAction SilentlyContinue
+            Remove-Item Env:HC_TERMINAL_ID, Env:HCR_FAKE_CLAUDE_STARTS -ErrorAction SilentlyContinue
+            $env:PATH = $savedEnv['PATH']
         }
     }
 
