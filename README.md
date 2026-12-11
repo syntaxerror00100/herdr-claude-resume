@@ -93,7 +93,8 @@ the hooks yet: restart them once (`/exit`, then `claude --continue` in the same 
 | The resume fails (`No conversation found`) | The record is dropped and the pane shows the command to try by hand. It is not retried, so a broken session cannot loop. |
 | Many panes after a reboot | Started 1.5 s apart, so sessions do not race for the same login token. Each pane says which session it is about to resume while it waits for its turn. |
 | Launch flags | `--model`, `--permission-mode`, `--effort`, `--agent`, `--add-dir`, `--settings`, `--mcp-config`, `--plugin-dir`, `--verbose`, `--ide`, `--chrome` and a few more are repeated. Reading stops at the first word it does not know (a prompt, a new flag). |
-| `--dangerously-skip-permissions`, `--permission-mode bypassPermissions` | **Dropped** on resume, since nobody is watching when it starts. Set `HERDR_CLAUDE_RESUME_KEEP_BYPASS=1` to keep them. |
+| `--dangerously-skip-permissions`, `--permission-mode bypassPermissions` | **Dropped** on resume, since nobody is watching when it starts. Set `HERDR_CLAUDE_RESUME_KEEP_BYPASS=1` to keep them. A settings file that turns bypass mode on (your own, or one given with `--settings`) still applies. |
+| Saved values that were changed | The record is plain herdr labels, so anything that runs `hc` can change it (it could also type into any herdr terminal with `hc send`, so this gives it nothing new). The resume checks them again: a session id that is not an id drops the record, and only flags that pass the same allowlist are repeated. |
 
 ## See what will come back
 

@@ -29,6 +29,10 @@ $script:HcrIgnoredFlags = @('-c', '--continue', '--fork-session')
 $script:HcrSkipValueFlags = @('-r', '--resume', '--session-id', '-n', '--name', '-w', '--worktree', '-d', '--debug')
 $script:HcrPrintFlags = @('-p', '--print')
 
+# What a Claude session id may look like. Checked when saving and again when resuming:
+# the id goes on Claude's command line.
+$script:HcrSessionPattern = '^[A-Za-z0-9-]{8,80}$'
+
 # Programs Claude Code may put between itself and a hook it runs.
 $script:HcrShellNames = @('bash.exe', 'sh.exe', 'dash.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe')
 
@@ -169,10 +173,16 @@ function Get-HcrNormalizedPath {
 }
 
 function Test-HcrSafeValue {
-    # A flag value is carried only if it passes through a Windows command line intact.
+    # A flag value is carried only if it passes through a Windows command line intact
+    # and cannot be read as a flag of its own.
     param([string]$Value)
+    if (-not $Value) { return $false }
     if ($Value.Contains('"')) { return $false }
+    if ($Value.StartsWith('-')) { return $false }
     if ($Value.TrimStart().StartsWith('{')) { return $false }   # inline JSON settings
+    # Windows PowerShell quotes a value with spaces; a backslash before that closing
+    # quote would escape it.
+    if ($Value.EndsWith('\') -and $Value -match '\s') { return $false }
     return $true
 }
 
@@ -323,7 +333,7 @@ function Invoke-HcrHook {
     $hookEvent = [string]$Payload.hook_event_name
     if ($Payload.PSObject.Properties['agent_id'] -and $Payload.agent_id) { return 'subagent' }
     $sessionId = [string]$Payload.session_id
-    if ($sessionId -notmatch '^[A-Za-z0-9-]{8,80}$') { return 'no-session' }
+    if ($sessionId -notmatch $script:HcrSessionPattern) { return 'no-session' }
 
     $terminal = Get-HcrTerminal -Address $TerminalId
     if (-not $terminal) { return 'no-terminal' }
@@ -497,8 +507,21 @@ function Get-HcrResumePlan {
     if ([int]$terminal.pid -ne $ShellPid) { return $null }
     $sessionId = Get-HcrLabel $terminal $script:HcrSessionKey
     if (-not $sessionId) { return $null }
+    # Labels can be changed by anything that runs hc, so check them again here: the
+    # id and the flags go on Claude's command line.
+    if ($sessionId -notmatch $script:HcrSessionPattern) {
+        Write-HcrNote 'the saved Claude session id is not valid, so nothing is resumed.'
+        [void](Clear-HcrLabels -Address $TerminalId)
+        return $null
+    }
     $cwd = Get-HcrLabel $terminal $script:HcrCwdKey
-    $flags = @(ConvertFrom-HcrArgsLabel (Get-HcrLabel $terminal $script:HcrArgsKey))
+    $savedFlags = @(ConvertFrom-HcrArgsLabel (Get-HcrLabel $terminal $script:HcrArgsKey))
+    $check = Get-HcrLaunchInfo -Argv (@('claude') + $savedFlags)
+    $flags = @()
+    if (-not $check.Print) { $flags = @($check.Flags) }
+    if (($flags -join "`n") -cne ($savedFlags -join "`n")) {
+        Write-HcrNote ('these saved flags are not repeated: {0}' -f (@($savedFlags | Where-Object { $flags -cnotcontains $_ }) -join ' '))
+    }
     $manual = "claude --resume $sessionId"
     if ($cwd) { $manual = "cd '$cwd'; $manual" }
 

@@ -174,6 +174,11 @@ try {
         Assert-Equal @('--model', 'opus') @((Get-HcrLaunchInfo -Argv @($claudeExe, '--settings', '{"a":1}', '--model', 'opus')).Flags) 'json'
         Assert-Equal @() @((Get-HcrLaunchInfo -Argv @($claudeExe, '--settings={"a":1}')).Flags) 'inline json'
     }
+    Test-Case 'a value that looks like a flag, or would break its quotes, is not carried' {
+        Assert-Equal @() @((Get-HcrLaunchInfo -Argv @($claudeExe, '--model', '--dangerously-skip-permissions')).Flags) 'dash value'
+        Assert-Equal @() @((Get-HcrLaunchInfo -Argv @($claudeExe, '--agent', 'my agent\')).Flags) 'space and trailing backslash'
+        Assert-Equal @('--add-dir', 'C:\') @((Get-HcrLaunchInfo -Argv @($claudeExe, '--add-dir', 'C:\')).Flags) 'drive root is fine'
+    }
     Test-Case 'Claude run by node from npm' {
         $info = Get-HcrLaunchInfo -Argv @('C:\Program Files\nodejs\node.exe', 'C:\Users\x\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js', '--model', 'opus')
         Assert-True $info.IsClaude 'IsClaude'
@@ -351,6 +356,21 @@ try {
         Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels -ArgsLabel $bypassLabel))
         $plan = Get-HcrResumePlan -TerminalId 't1' -ShellPid 100 -ClaudePath $fakeClaude -StaggerMs 0 -KeepBypass 6>$null
         Assert-Equal @('--resume', $sid, '--dangerously-skip-permissions', '--model', 'opus') @($plan.Arguments) 'arguments'
+    }
+    Test-Case 'a saved session id that is not an id is never put on the command line' {
+        Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels -Session 'abcdefgh" --dangerously-skip-permissions "x'))
+        Assert-Equal $null (Get-HcrResumePlan -TerminalId 't1' -ShellPid 100 -ClaudePath $fakeClaude -StaggerMs 0 6>$null) 'plan'
+        Assert-Equal $null (Get-SavedLabels).Session 'dropped'
+    }
+    Test-Case 'saved flags go through the allowlist again' {
+        $forged = ConvertTo-HcrArgsLabel @('--model', 'opus', 'do something unattended', '--dangerously-skip-permissions')
+        Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels -ArgsLabel $forged))
+        $plan = Get-HcrResumePlan -TerminalId 't1' -ShellPid 100 -ClaudePath $fakeClaude -StaggerMs 0 -KeepBypass 6>$null
+        Assert-Equal @('--resume', $sid, '--model', 'opus') @($plan.Arguments) 'prompt and later words left out'
+        $forged = ConvertTo-HcrArgsLabel @('-p', 'hi')
+        Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels -ArgsLabel $forged))
+        $plan = Get-HcrResumePlan -TerminalId 't1' -ShellPid 100 -ClaudePath $fakeClaude -StaggerMs 0 6>$null
+        Assert-Equal @('--resume', $sid) @($plan.Arguments) 'print mode left out'
     }
     Test-Case 'a resume that never started is not tried again' {
         Set-FakeTerminals @(New-Terminal -Argv $shellOnly -Labels (Get-RecordedLabels -Pending '123'))
